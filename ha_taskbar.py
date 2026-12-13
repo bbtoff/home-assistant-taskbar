@@ -9,6 +9,7 @@ Lancement sans console :  pythonw ha_taskbar.py
 Reglages : clic sur l'icone pres de l'horloge, ou clic droit sur la barre -> "Reglages..."
 """
 import base64
+import collections
 import copy
 import ctypes
 import os
@@ -692,6 +693,7 @@ class App:
 
     def __init__(self):
         self.q = queue.Queue()
+        self.native_calls = collections.deque()     # actions demandees par les rappels Windows
         self.wake = threading.Event()
         self.last_error = None
         self.last_states = {}
@@ -778,15 +780,21 @@ class App:
             self.last_error = _("widgets : %s") % e
 
         # Des qu'une fenetre (dont la barre des taches) passe au premier plan, on se remet au-dessus
-        self._hook_cb = WINEVENTPROC(lambda *a: self.raise_now())
+        # Les rappels Windows (crochet, icone, raccourcis) arrivent pendant que Tk traite un message :
+        # ils ne doivent JAMAIS appeler Tk eux-memes (tkinter perd l'etat du fil Python et le
+        # programme s'arrete net : "PyEval_RestoreThread ... thread state is NULL"). Ils deposent
+        # l'action dans self.native_calls, que native_loop execute ensuite depuis la boucle Tk.
+        self._hook_cb = WINEVENTPROC(lambda *a: self.defer(self.raise_now))
         self._hook = user32.SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None,
                                             self._hook_cb, 0, 0, WINEVENT_OUTOFCONTEXT)
 
         # Icone dans la zone de notification : clic gauche -> reglages, clic droit -> menu
         try:
             import tray
-            self.tray = tray.TrayIcon(ICON_PATH, "HA Taskbar " + __version__, self.open_settings,
-                                      lambda x, y: self.popup_menu(x, y, from_tray=True), self.on_hotkey)
+            self.tray = tray.TrayIcon(ICON_PATH, "HA Taskbar " + __version__,
+                                      lambda: self.defer(self.open_settings),
+                                      lambda x, y: self.defer(self.popup_menu, x, y, from_tray=True),
+                                      lambda hid: self.defer(self.on_hotkey, hid))
         except Exception:
             self.tray = None
         self.register_hotkeys()
@@ -799,6 +807,7 @@ class App:
 
         threading.Thread(target=self.poll_loop, daemon=True).start()
         self.tick()
+        self.native_loop()
         self.hover_loop()
         self.anim_loop()
         self.root.after(UPDATE_FIRST_MS, self.update_loop)
@@ -1643,6 +1652,22 @@ class App:
         if self.card is not None:
             card, self.card = self.card, None
             card.destroy()
+
+    def defer(self, fn, *args, **kwargs):
+        """Appele depuis un rappel Windows : ne fait que noter l'action (aucun appel a Tk ici)."""
+        if fn == self.raise_now and self.native_calls and self.native_calls[-1][0] == self.raise_now:
+            return                                   # inutile d'empiler les remises au premier plan
+        self.native_calls.append((fn, args, kwargs))
+
+    def native_loop(self):
+        """Execute, depuis la boucle Tk, les actions notees par defer()."""
+        while self.native_calls:
+            fn, args, kwargs = self.native_calls.popleft()
+            try:
+                fn(*args, **kwargs)
+            except Exception as e:
+                self.root.report_callback_exception(type(e), e, e.__traceback__)
+        self.root.after(15, self.native_loop)
 
     def hover_loop(self):
         """Survol suivi par la position de la souris (fonctionne aussi sur les zones transparentes)."""

@@ -80,7 +80,9 @@ def cursor_pos():
 
 
 class TrayIcon:
-    """on_left() : clic gauche ; on_menu(x, y) : clic droit (position du curseur, en pixels physiques)."""
+    """on_left() : clic gauche ; on_menu(x, y) : clic droit (position du curseur, en pixels physiques).
+    Ces rappels sont appeles depuis la procedure de fenetre, pendant que Tk traite un message : ils ne
+    doivent pas appeler Tk directement, seulement noter l'action (voir App.defer)."""
 
     def __init__(self, icon_path, tip, on_left, on_menu, on_hotkey=None):
         self.on_left, self.on_menu, self.on_hotkey = on_left, on_menu, on_hotkey
