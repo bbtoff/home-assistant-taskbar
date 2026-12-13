@@ -14,7 +14,7 @@ from anim_icons import ANIM_ICONS
 import i18n
 from i18n import _
 
-__version__ = "1.11.0"
+__version__ = "1.11.1"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # Version installee (exe PyInstaller) : la config va dans %APPDATA%\HATaskbar,
