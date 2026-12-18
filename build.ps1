@@ -65,6 +65,7 @@ Write-Host "== PyInstaller"
     --name HATaskbar --windowed --onedir `
     --icon "$here\assets\ha_taskbar.ico" `
     --version-file "$vfile" `
+    --manifest "$here\installer\HATaskbar.exe.manifest" `
     --add-data "$here\assets\ha_taskbar.ico;assets" `
     --add-data "$here\sv_ttk;sv_ttk" `
     --hidden-import settings_ui --hidden-import card_ui --hidden-import update_ui --hidden-import ui_theme --hidden-import tray --hidden-import screens `

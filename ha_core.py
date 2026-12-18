@@ -53,7 +53,8 @@ DEFAULT_CONFIG = {
     "font_size": 9,
     "opacity": 1.0,
     "transparent_bg": True,
-    "hide_on_fullscreen": True,
+    "hide_on_fullscreen": True,      # ancien mode seulement : une zone incrustee disparait avec la barre
+    "embed_in_taskbar": True,        # zones incrustees dans la barre (SetParent) ; False = ancien mode flottant
     "show_icons": True,
     "anim_icons": True,              # icones animees (flamme, ventilateur...) quand l'element est actif
     "check_updates": True,           # cherche une nouvelle version sur GitHub (au demarrage puis 1 fois/jour)

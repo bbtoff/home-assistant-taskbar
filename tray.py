@@ -84,8 +84,9 @@ class TrayIcon:
     Ces rappels sont appeles depuis la procedure de fenetre, pendant que Tk traite un message : ils ne
     doivent pas appeler Tk directement, seulement noter l'action (voir App.defer)."""
 
-    def __init__(self, icon_path, tip, on_left, on_menu, on_hotkey=None):
+    def __init__(self, icon_path, tip, on_left, on_menu, on_hotkey=None, on_taskbar_created=None):
         self.on_left, self.on_menu, self.on_hotkey = on_left, on_menu, on_hotkey
+        self.on_taskbar_created = on_taskbar_created   # l'Explorateur a redemarre (nouvelle barre)
         self.hotkeys = set()
         self.tip = tip
         self.added = False
@@ -191,5 +192,10 @@ class TrayIcon:
             return 0
         if msg == self.taskbar_created and self.taskbar_created:
             self.add()                        # l'Explorateur a redemarre : on remet l'icone
+            try:
+                if self.on_taskbar_created:
+                    self.on_taskbar_created()     # ... et on se re-incruste dans la nouvelle barre
+            except Exception:
+                pass
             return 0
         return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
