@@ -1,8 +1,9 @@
 """
 HA Taskbar - affiche des capteurs / boutons Home Assistant sur la barre des taches Windows 11.
 
-Principe : une petite fenetre sans bordure, "toujours au premier plan", positionnee
-sur une zone libre de la barre des taches (Windows 11 ne supporte plus les deskbands).
+Principe : une petite fenetre sans bordure, incrustee dans la barre des taches (fenetre enfant de
+Shell_TrayWnd via SetParent) sur une zone libre (Windows 11 ne supporte plus les deskbands).
+Option embed_in_taskbar = false : ancien mode, fenetre "toujours au premier plan" posee dessus.
 
 Aucune dependance externe : Python 3.8+ (tkinter + ctypes + urllib).
 Lancement sans console :  pythonw ha_taskbar.py
@@ -78,10 +79,39 @@ class MONITORINFO(ctypes.Structure):
 
 user32.GetMonitorInfoW.argtypes = [wintypes.HANDLE, ctypes.POINTER(MONITORINFO)]
 
-HWND_TOPMOST = -1
-SWP_NOSIZE, SWP_NOMOVE, SWP_NOACTIVATE = 0x0001, 0x0002, 0x0010
-GWL_EXSTYLE = -20
+# Styles en 64 bits : GetWindowLongPtrW / SetWindowLongPtrW (simples macros en Python 32 bits)
+LONG_PTR = ctypes.c_ssize_t
+try:
+    _GetWindowLongPtr, _SetWindowLongPtr = user32.GetWindowLongPtrW, user32.SetWindowLongPtrW
+except AttributeError:
+    _GetWindowLongPtr, _SetWindowLongPtr = user32.GetWindowLongW, user32.SetWindowLongW
+_GetWindowLongPtr.restype = LONG_PTR
+_GetWindowLongPtr.argtypes = [wintypes.HWND, ctypes.c_int]
+_SetWindowLongPtr.restype = LONG_PTR
+_SetWindowLongPtr.argtypes = [wintypes.HWND, ctypes.c_int, LONG_PTR]
+user32.SetParent.restype = wintypes.HWND
+user32.SetParent.argtypes = [wintypes.HWND, wintypes.HWND]
+user32.GetParent.restype = wintypes.HWND
+user32.GetParent.argtypes = [wintypes.HWND]
+user32.GetWindow.restype = wintypes.HWND
+user32.GetWindow.argtypes = [wintypes.HWND, ctypes.c_uint]
+user32.IsWindow.argtypes = [wintypes.HWND]
+user32.IsWindowVisible.argtypes = [wintypes.HWND]
+user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+user32.GetLayeredWindowAttributes.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD),
+                                              ctypes.POINTER(ctypes.c_ubyte), ctypes.POINTER(wintypes.DWORD)]
+user32.SetLayeredWindowAttributes.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_ubyte, wintypes.DWORD]
+user32.UnhookWinEvent.argtypes = [wintypes.HANDLE]
+
+HWND_TOP, HWND_TOPMOST = 0, -1
+SWP_NOSIZE, SWP_NOMOVE, SWP_NOACTIVATE, SWP_FRAMECHANGED = 0x0001, 0x0002, 0x0010, 0x0020
+SW_HIDE, SW_SHOWNOACTIVATE = 0, 4
+GW_HWNDPREV = 3
+GWL_STYLE, GWL_EXSTYLE = -16, -20
+WS_POPUP, WS_CHILD, WS_CLIPSIBLINGS = 0x80000000, 0x40000000, 0x04000000
 WS_EX_TOOLWINDOW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE = 0x00000080, 0x00040000, 0x08000000
+WS_EX_TOPMOST, WS_EX_LAYERED = 0x00000008, 0x00080000
 GA_ROOT = 2
 MONITOR_DEFAULTTONEAREST = 2
 ERROR_ALREADY_EXISTS = 183
@@ -89,14 +119,95 @@ EVENT_SYSTEM_FOREGROUND = 0x0003
 WINEVENT_OUTOFCONTEXT = 0x0000
 
 
+def get_long(hwnd, index):
+    """Style (GWL_STYLE / GWL_EXSTYLE) en entier 32 bits non signe."""
+    return _GetWindowLongPtr(hwnd, index) & 0xFFFFFFFF
+
+
+def set_long(hwnd, index, value):
+    value &= 0xFFFFFFFF
+    if ctypes.sizeof(LONG_PTR) == 4 and value & 0x80000000:
+        value -= 0x100000000          # Python 32 bits : LONG signe
+    _SetWindowLongPtr(hwnd, index, value)
+
+
 def tool_window(hwnd):
     """Pas de bouton dans la barre des taches, pas de vol du focus. A reappliquer apres certains
-    reglages Tk (-transparentcolor remet le style etendu a zero)."""
+    reglages Tk (-transparentcolor remet le style etendu a zero). Ne touche pas a WS_CHILD et ne remet
+    jamais WS_EX_TOPMOST sur une fenetre incrustee."""
     if hwnd:
-        ex = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+        ex = get_long(hwnd, GWL_EXSTYLE)
         want = (ex | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) & ~WS_EX_APPWINDOW
+        if get_long(hwnd, GWL_STYLE) & WS_CHILD:
+            want &= ~WS_EX_TOPMOST
         if want != ex:
-            user32.SetWindowLongW(hwnd, GWL_EXSTYLE, want)
+            set_long(hwnd, GWL_EXSTYLE, want)
+
+
+def _relayer(hwnd):
+    """Windows 11 : une fenetre enfant WS_EX_LAYERED reste sous le rendu DirectComposition de la barre
+    tant qu'on ne retire pas puis remet ce style. Retirer le style efface couleur cle et opacite : on
+    les relit avant et on les reapplique apres."""
+    ex = get_long(hwnd, GWL_EXSTYLE)
+    if not ex & WS_EX_LAYERED:
+        return
+    key, alpha, flags = wintypes.DWORD(), ctypes.c_ubyte(), wintypes.DWORD()
+    got = user32.GetLayeredWindowAttributes(hwnd, ctypes.byref(key), ctypes.byref(alpha), ctypes.byref(flags))
+    set_long(hwnd, GWL_EXSTYLE, ex & ~WS_EX_LAYERED)
+    set_long(hwnd, GWL_EXSTYLE, ex)
+    if got and flags.value:
+        user32.SetLayeredWindowAttributes(hwnd, key.value, alpha.value, flags.value)
+
+
+def embed_as_child(hwnd, parent):
+    """Fait de hwnd une fenetre enfant de la barre des taches `parent` (Shell_TrayWnd ou
+    Shell_SecondaryTrayWnd), comme embed_as_child de Claude-Code-Usage-Monitor. True si reussi ;
+    en cas d'echec la fenetre redevient une fenetre flottante."""
+    if not hwnd or not parent or not user32.IsWindow(parent):
+        return False
+    style = get_long(hwnd, GWL_STYLE)
+    set_long(hwnd, GWL_STYLE, (style & ~WS_POPUP) | WS_CHILD | WS_CLIPSIBLINGS)
+    ex = get_long(hwnd, GWL_EXSTYLE)
+    set_long(hwnd, GWL_EXSTYLE, (ex | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) & ~(WS_EX_APPWINDOW | WS_EX_TOPMOST))
+    if user32.GetParent(hwnd) != parent:
+        user32.SetParent(hwnd, parent)
+    if user32.GetParent(hwnd) != parent:
+        detach_to_popup(hwnd)
+        return False
+    _relayer(hwnd)
+    user32.SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED)
+    return True
+
+
+def detach_to_popup(hwnd):
+    """Inverse d'embed_as_child : fenetre flottante "toujours au premier plan" (ancien mode)."""
+    if not hwnd:
+        return
+    style = get_long(hwnd, GWL_STYLE)
+    set_long(hwnd, GWL_STYLE, (style & ~WS_CHILD) | WS_POPUP)
+    if style & WS_CHILD:
+        user32.SetParent(hwnd, None)
+    ex = get_long(hwnd, GWL_EXSTYLE)
+    set_long(hwnd, GWL_EXSTYLE, (ex | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) & ~WS_EX_APPWINDOW)
+    _relayer(hwnd)
+    user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED)
+
+
+def client_origin(hwnd):
+    """Coin haut-gauche de la zone client de hwnd, en coordonnees ecran."""
+    p = wintypes.POINT(0, 0)
+    user32.ClientToScreen(hwnd, ctypes.byref(p))
+    return p.x, p.y
+
+
+def wrapper_hwnd(win):
+    """Fenetre Windows de premier niveau creee par Tk pour une Toplevel (celle qu'on deplace)."""
+    try:
+        return int(win.wm_frame(), 16)
+    except (tk.TclError, ValueError):
+        return user32.GetAncestor(win.winfo_id(), GA_ROOT)
 
 
 def get_rect(hwnd):
@@ -248,7 +359,7 @@ class Item:
         self.set_bg(self.app.colors["hover" if on else "bg"])
 
     def contains_x(self, x_root):
-        fx = self.frame.winfo_rootx()
+        fx = self.app.screen_x(self.frame)
         return fx <= x_root < fx + self.frame.winfo_width()
 
     def on_press(self, _e=None):
@@ -496,8 +607,9 @@ class PanelButton(Item):
 
 
 class Zone:
-    """Une zone de la barre (gauche ou droite) : une fenetre sans bordure, toujours au premier plan,
-    plus une fenetre "attrape-clics" en mode fond transparent."""
+    """Une zone de la barre (gauche ou droite) : une fenetre sans bordure incrustee dans la barre des
+    taches de son ecran (ou, ancien mode, toujours au premier plan), plus une fenetre "attrape-clics"
+    en mode fond transparent."""
 
     def __init__(self, app, side, win, screen=""):
         self.app = app
@@ -514,12 +626,16 @@ class Zone:
         self.wanted = False      # la zone a quelque chose a afficher
         self.shown = True
         self.geom = None
+        self.embedded = False    # fenetre enfant de la barre des taches (SetParent)
+        self.parent = None       # barre des taches qui contient la zone
+        self._embed_retry = 0.0  # incrustation refusee : prochain essai
         win.withdraw()
         win.overrideredirect(True)
-        win.attributes("-topmost", True)
+        if not app.embed:
+            win.attributes("-topmost", True)
         win.geometry("1x1+-32000+-32000")
         win.update_idletasks()
-        self.hwnd = user32.GetAncestor(win.winfo_id(), GA_ROOT)
+        self.hwnd = wrapper_hwnd(win)
         tool_window(self.hwnd)
         win.deiconify()
         win.update_idletasks()
@@ -536,7 +652,10 @@ class Zone:
             self.win.attributes("-alpha", max(0.2, min(1.0, float(cfg.get("opacity", 1.0)))))
         except (tk.TclError, ValueError):
             pass
+        self.hwnd = wrapper_hwnd(self.win)
         tool_window(self.hwnd)
+        # -transparentcolor / -alpha ont reecrit le style etendu : on (re)incruste apres
+        self.set_embedded(self.app.embed)
         if self.container is not None:
             self.container.destroy()
         self.container = tk.Frame(self.win, bg=colors["bg"])
@@ -619,10 +738,11 @@ class Zone:
         self.hit = tk.Toplevel(app.root)
         self.hit.overrideredirect(True)
         self.hit.configure(bg="black")
-        self.hit.attributes("-topmost", True)
+        if not app.embed:
+            self.hit.attributes("-topmost", True)
         self.hit.attributes("-alpha", 0.01)   # non nul -> Windows lui envoie bien les clics
         self.hit.update_idletasks()
-        self.hit_hwnd = user32.GetAncestor(self.hit.winfo_id(), GA_ROOT)
+        self.hit_hwnd = wrapper_hwnd(self.hit)
         tool_window(self.hit_hwnd)
         self.hit.bind("<ButtonPress-1>", lambda e: app._hit_dispatch(e, "on_press"))
         self.hit.bind("<Control-ButtonPress-1>", lambda e: app._hit_drag(e))
@@ -631,7 +751,9 @@ class Zone:
         self.hit.bind("<MouseWheel>", lambda e: app._hit_dispatch(e, "on_wheel"))
         self.hit.bind("<Button-2>", lambda e: app._hit_dispatch(e, "on_middle"))
         self.hit.bind("<Button-3>", lambda e: app.show_menu(e, app.item_at(e.x_root, e.y_root)))
-        if not self.shown:
+        if app.embed:
+            self.shown = None     # incrustee par set_embedded, visibilite reappliquee au prochain tick
+        elif not self.shown:
             self.hit.withdraw()
         self.geom = None          # force le placement au prochain tick
 
@@ -652,24 +774,113 @@ class Zone:
     def show(self, on):
         if on == self.shown:
             return
-        for w in (self.win, self.hit):
-            if w is not None:
-                w.deiconify() if on else w.withdraw()
-        if on:
+        if self.embedded:
+            # fenetre enfant : ShowWindow direct (wm deiconify de Tk donnerait le focus a la zone)
             for h in self.hwnds():
-                tool_window(h)
+                user32.ShowWindow(h, SW_SHOWNOACTIVATE if on else SW_HIDE)
+        else:
+            for w in (self.win, self.hit):
+                if w is not None:
+                    w.deiconify() if on else w.withdraw()
+            if on:
+                for h in self.hwnds():
+                    tool_window(h)
         self.shown = on
         self.geom = None
 
+    # ---------------- incrustation dans la barre des taches (SetParent)
+    def set_embedded(self, on):
+        """Incruste la zone (et son attrape-clics) dans la barre des taches de son ecran, ou revient a
+        l'ancien mode flottant. Rappele apres chaque reglage Tk qui reecrit les styles."""
+        tb = self.app.zone_taskbar(self) if on else None
+        if on and tb:
+            if not self.embedded:
+                for w in (self.win, self.hit):
+                    if w is not None:
+                        try:
+                            w.attributes("-topmost", False)   # avant SetParent : plus de WS_EX_TOPMOST
+                            if w.state() == "withdrawn":
+                                w.deiconify()
+                        except tk.TclError:
+                            pass
+            ok = all([embed_as_child(h, tb) for h in self.hwnds()])
+            if ok:
+                if self.hit_hwnd:      # attrape-clics juste sous la zone, dans le meme parent
+                    user32.SetWindowPos(self.hit_hwnd, self.hwnd, 0, 0, 0, 0,
+                                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+                if not self.embedded or self.parent != tb:
+                    self.shown = None
+                self.embedded, self.parent = True, tb
+                self.geom = None
+                return True
+            self._embed_retry = time.monotonic() + 5    # refuse : ancien mode, nouvel essai plus tard
+        if self.embedded or on:
+            for h in self.hwnds():
+                detach_to_popup(h)
+            for w in (self.win, self.hit):
+                if w is not None:
+                    try:
+                        w.attributes("-topmost", True)
+                    except tk.TclError:
+                        pass
+            if self.embedded:
+                self.shown = None
+        self.embedded, self.parent = False, None
+        self.geom = None
+        return False
+
+    def ensure_parent(self, tb):
+        """Incrustee : toujours enfant de la barre actuelle (l'Explorateur a pu redemarrer) et au-dessus
+        des autres fenetres enfants de la barre."""
+        if not self.hwnd:
+            return
+        if self.embedded and tb == self.parent and user32.GetParent(self.hwnd) == tb and user32.IsWindow(tb):
+            prev = user32.GetWindow(self.hwnd, GW_HWNDPREV)
+            if prev and prev not in self.app.own_hwnds():
+                user32.SetWindowPos(self.hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+                if self.hit_hwnd:
+                    user32.SetWindowPos(self.hit_hwnd, self.hwnd, 0, 0, 0, 0,
+                                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+            return
+        if not self.embedded and time.monotonic() < self._embed_retry:
+            return
+        self.set_embedded(True)
+
+    def screen_x(self, widget=None):
+        """Abscisse ecran d'un widget de la zone. Incrustee, la zone est une fenetre enfant : Tk la
+        croit de premier niveau et donne des coordonnees relatives a la barre -> GetWindowRect."""
+        base = self.win.winfo_rootx()
+        off = widget.winfo_rootx() - base if widget is not None else 0
+        return (get_rect(self.hwnd).left if self.embedded else base) + off
+
     def contains(self, x, y):
+        if not self.shown:
+            return False
+        if self.embedded:
+            if not user32.IsWindowVisible(self.hwnd):     # barre masquee (plein ecran, masquage auto)
+                return False
+            r = get_rect(self.hwnd)
+            return r.left <= x < r.right and r.top <= y < r.bottom
         w = self.win
         rx, ry = w.winfo_rootx(), w.winfo_rooty()
-        return self.shown and rx <= x < rx + w.winfo_width() and ry <= y < ry + w.winfo_height()
+        return rx <= x < rx + w.winfo_width() and ry <= y < ry + w.winfo_height()
 
     def place(self, r, offset):
         h = r.bottom - r.top
         w = max(1, self.container.winfo_reqwidth())
         x = r.right - offset - w if self.side == "right" else r.left + offset
+        if self.embedded:
+            # coordonnees relatives a la zone client de la barre (fenetre parente)
+            ox, oy = client_origin(self.parent)
+            geom = "%dx%d+%d+%d@%s" % (w, h, x - ox, r.top - oy, self.parent)
+            if geom != self.geom:
+                self.win.geometry("%dx%d" % (w, h))
+                user32.SetWindowPos(self.hwnd, HWND_TOP, x - ox, r.top - oy, w, h, SWP_NOACTIVATE)
+                if self.hit is not None and self.hit_hwnd:
+                    self.hit.geometry("%dx%d" % (w, h))
+                    user32.SetWindowPos(self.hit_hwnd, self.hwnd, x - ox, r.top - oy, w, h, SWP_NOACTIVATE)
+                self.geom = geom
+            return
         geom = "%dx%d+%d+%d" % (w, h, x, r.top)
         if geom != self.geom:
             # Position appliquee via Win32 : Tk ignore parfois "wm geometry" quand plusieurs fenetres
@@ -681,7 +892,8 @@ class Zone:
             self.geom = geom
 
     def raise_now(self):
-        if self.shown:
+        """Ancien mode seulement : une zone incrustee n'a pas a passer devant."""
+        if self.shown and not self.embedded:
             flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
             if self.hit_hwnd:   # l'attrape-clics d'abord, la zone ensuite -> la zone reste au-dessus
                 user32.SetWindowPos(self.hit_hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags)
@@ -741,6 +953,9 @@ class App:
         self.panel_win = None    # panneau ouvert
         self._panel_closed_at = 0.0
         self._tray_visible = None
+        self.embed = True        # zones incrustees dans la barre des taches (embed_in_taskbar)
+        self._hook = None        # crochet "premier plan" (ancien mode seulement)
+        self._hook_cb = WINEVENTPROC(lambda *a: self.defer(self.raise_now))
 
         self.root = tk.Tk()
         self.root.withdraw()
@@ -760,17 +975,18 @@ class App:
         self.history.listeners.append(self.refresh_sparks)
         self.widget_mgr = None
         self._hist_key = None
-        # Deux zones : la fenetre principale a gauche, une 2e fenetre a droite. Les fenetres sont
-        # affichees (hors ecran) avant d'y mettre quoi que ce soit : creer une Toplevel avant
-        # l'affichage de la fenetre principale bloque le positionnement (bizarrerie Tk).
-        left = Zone(self, "left", self.root)
-        self.zones = [left, Zone(self, "right", tk.Toplevel(self.root))]
-        self.main_zone = left
         try:
             cfg = load_config()
         except Exception as e:
             cfg = copy.deepcopy(DEFAULT_CONFIG)
             self.last_error = _("config.json illisible : %s") % e
+        self.embed = bool(cfg.get("embed_in_taskbar", True))
+        # Deux zones (gauche, droite), chacune dans sa Toplevel ; la fenetre principale Tk reste cachee.
+        # Incrustees, les zones sont des fenetres enfants de la barre : si l'Explorateur redemarre,
+        # Windows les detruit avec la barre ; la fenetre principale ne doit pas en faire partie (sa
+        # destruction fermerait le programme). Les zones sont recreees (rebuild_zones).
+        self.zones = [Zone(self, "left", tk.Toplevel(self.root)), Zone(self, "right", tk.Toplevel(self.root))]
+        self.main_zone = self.zones[0]
         self.apply_config(cfg)
         try:
             from widgets_ui import WidgetManager
@@ -779,22 +995,21 @@ class App:
         except Exception as e:
             self.last_error = _("widgets : %s") % e
 
-        # Des qu'une fenetre (dont la barre des taches) passe au premier plan, on se remet au-dessus
         # Les rappels Windows (crochet, icone, raccourcis) arrivent pendant que Tk traite un message :
         # ils ne doivent JAMAIS appeler Tk eux-memes (tkinter perd l'etat du fil Python et le
         # programme s'arrete net : "PyEval_RestoreThread ... thread state is NULL"). Ils deposent
         # l'action dans self.native_calls, que native_loop execute ensuite depuis la boucle Tk.
-        self._hook_cb = WINEVENTPROC(lambda *a: self.defer(self.raise_now))
-        self._hook = user32.SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None,
-                                            self._hook_cb, 0, 0, WINEVENT_OUTOFCONTEXT)
+        # (Le crochet "premier plan" de l'ancien mode est pose par apply_config : set_fg_hook.)
 
-        # Icone dans la zone de notification : clic gauche -> reglages, clic droit -> menu
+        # Icone dans la zone de notification : clic gauche -> reglages, clic droit -> menu ;
+        # sa fenetre cachee recoit aussi "TaskbarCreated" (l'Explorateur a redemarre)
         try:
             import tray
             self.tray = tray.TrayIcon(ICON_PATH, "HA Taskbar " + __version__,
                                       lambda: self.defer(self.open_settings),
                                       lambda x, y: self.defer(self.popup_menu, x, y, from_tray=True),
-                                      lambda hid: self.defer(self.on_hotkey, hid))
+                                      lambda hid: self.defer(self.on_hotkey, hid),
+                                      on_taskbar_created=lambda: self.defer(self.on_taskbar_created))
         except Exception:
             self.tray = None
         self.register_hotkeys()
@@ -835,12 +1050,60 @@ class App:
         if self.tray is not None:
             self.tray.remove()
             self.tray = None
+        self.set_fg_hook(False)
         self.root.destroy()
+
+    # ---------------- incrustation : crochet de l'ancien mode, redemarrage de l'Explorateur
+    def set_fg_hook(self, on):
+        """Ancien mode (zones flottantes) : des qu'une fenetre passe au premier plan, on se remet
+        au-dessus. Inutile quand les zones sont incrustees dans la barre."""
+        if on and not self._hook:
+            self._hook = user32.SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None,
+                                                self._hook_cb, 0, 0, WINEVENT_OUTOFCONTEXT)
+        elif not on and self._hook:
+            user32.UnhookWinEvent(self._hook)
+            self._hook = None
+
+    def zones_alive(self):
+        """False si une fenetre de zone a disparu (detruite par Windows avec la barre des taches)."""
+        try:
+            return all(z.win.winfo_exists() and (not z.hwnd or user32.IsWindow(z.hwnd))
+                       and (z.hit is None or (z.hit.winfo_exists() and user32.IsWindow(z.hit_hwnd)))
+                       for z in self.zones)
+        except tk.TclError:
+            return False
+
+    def rebuild_zones(self):
+        """Recree toutes les zones (apres un redemarrage de l'Explorateur)."""
+        self.close_card()
+        self._cancel_press()
+        for z in self.zones:
+            z.destroy()
+        self.zones = [Zone(self, "left", tk.Toplevel(self.root)), Zone(self, "right", tk.Toplevel(self.root))]
+        self.main_zone = self.zones[0]
+        self.apply_config(self.cfg)
+
+    def on_taskbar_created(self):
+        """Message "TaskbarCreated" : nouvelle barre des taches, on s'y re-incruste."""
+        if not self.embed:
+            return
+        if not self.zones_alive():
+            self.rebuild_zones()
+            return
+        for z in self.zones:
+            z.set_embedded(True)
+
+    def screen_x(self, widget):
+        """Abscisse ecran d'un widget d'une zone (winfo_rootx est faux pour une zone incrustee)."""
+        top = widget.winfo_toplevel()
+        z = next((z for z in self.zones if z.win is top), None)
+        return z.screen_x(widget) if z is not None else widget.winfo_rootx()
 
     # ---------------- config
     def apply_config(self, cfg):
         """Applique une config (depuis le fichier ou en previsualisation depuis les reglages)."""
         self.cfg = cfg
+        self.embed = bool(cfg.get("embed_in_taskbar", True))
         self.sys_light = system_light()
         self.light = bar_light(cfg)
         self.colors = bar_colors(cfg, self.light)
@@ -923,6 +1186,7 @@ class App:
             self.history.reset()
         if self.widget_mgr is not None:
             self.widget_mgr.sync()
+        self.set_fg_hook(not self.embed)
         self.wake.set()
 
     # ---------------- panneau (un seul bouton sur la barre, liste verticale au-dessus)
@@ -1156,7 +1420,7 @@ class App:
                 zone = types.SimpleNamespace(side=side, screen=scr, items=[], shown=False)
         target = None                   # element devant lequel deposer (None = a la fin)
         for it in zone.items:
-            if it.frame.winfo_ismapped() and x < it.frame.winfo_rootx() + it.frame.winfo_width() / 2:
+            if it.frame.winfo_ismapped() and x < self.screen_x(it.frame) + it.frame.winfo_width() / 2:
                 target = it
                 break
         return zone, target
@@ -1540,7 +1804,7 @@ class App:
         for z in self.zones:
             m = z.more
             if m is not None and z.overflow and m.winfo_ismapped() and z.contains(x, y):
-                mx = m.winfo_rootx()
+                mx = self.screen_x(m)
                 if mx <= x < mx + m.winfo_width():
                     return z
         return None
@@ -1560,7 +1824,7 @@ class App:
         m.add_cascade(label=_("Ouvrir la carte"), menu=cards)
         self.menu_open = True
         try:
-            user32.SetForegroundWindow(zone.hwnd)
+            user32.SetForegroundWindow(self.menu_owner(zone))
             m.tk_popup(x, y)
         finally:
             self.menu_open = False
@@ -1620,7 +1884,7 @@ class App:
         user32.GetMonitorInfoW(user32.MonitorFromWindow(tb, MONITOR_DEFAULTTONEAREST), ctypes.byref(mi))
         work = mi.rcMonitor
         if item is not None:
-            cx = item.frame.winfo_rootx() + item.frame.winfo_width() // 2
+            cx = self.screen_x(item.frame) + item.frame.winfo_width() // 2
         else:
             cx = (work.left + work.right) // 2
         return cx, r.top, work.left, work.right
@@ -1823,6 +2087,17 @@ class App:
 
     def tick(self):
         try:
+            self._tick()
+        finally:
+            try:
+                self.root.after(400, self.tick)
+            except tk.TclError:
+                pass
+
+    def _tick(self):
+        if self.embed and not self.zones_alive():
+            self.rebuild_zones()       # barre des taches recreee : nos fenetres enfants ont ete detruites
+        try:
             while True:
                 kind, payload = self.q.get_nowait()
                 if kind == "rt_state":
@@ -1918,7 +2193,6 @@ class App:
                     if e in {c.get("entity_id") for c in self.panel_items}):
                 self.panel_win.schedule_refresh()
         self.reposition()
-        self.root.after(400, self.tick)
 
     def raise_now(self):
         if self.menu_open:
@@ -1929,10 +2203,18 @@ class App:
             return
         if not self.hidden:
             for z in self.zones:
-                z.raise_now()
+                z.raise_now()           # sans effet sur une zone incrustee
 
     def own_hwnds(self):
         return [h for z in self.zones for h in z.hwnds()]
+
+    def menu_owner(self, zone=None):
+        """Fenetre a mettre au premier plan avant un menu (sinon il ne se ferme pas en cliquant ailleurs).
+        Une zone incrustee est une fenetre enfant : on prend la fenetre cachee de l'icone (meme fil)."""
+        zone = zone or self.main_zone
+        if zone.embedded and self.tray is not None and self.tray.hwnd:
+            return self.tray.hwnd
+        return zone.hwnd
 
     def offset(self, side):
         key, default = ("offset_right", 300) if side == "right" else ("offset", 60)
@@ -1959,22 +2241,30 @@ class App:
     def reposition(self):
         tb = self.taskbar()
         if not tb:
+            for z in self.zones:                  # pas (encore) de barre : Explorateur en redemarrage
+                z.show(False)
             return
-        self.hidden = bool(self.cfg.get("hide_on_fullscreen", True)
+        # Plein ecran : une zone incrustee disparait avec la barre ; seul l'ancien mode doit se cacher
+        legacy = any(not z.embedded for z in self.zones if z.wanted)
+        self.hidden = bool(legacy and self.cfg.get("hide_on_fullscreen", True)
                            and foreground_is_fullscreen(self.own_hwnds(), tb))
         r = get_rect(tb)
         spans = self.tb_buttons.spans if (self.tb_buttons is not None and self.cfg.get("avoid_overlap", True)) \
             else None
         rects = {"": r}
+        bars = {"": tb}
         for z in self.zones:
             if z.screen not in rects:             # barre des taches d'un autre ecran
                 t = screens.find_taskbar(z.screen)
                 rects[z.screen] = get_rect(t) if t and t != tb else None
+                bars[z.screen] = t
             zr = rects[z.screen]
             if zr is None:
                 z.show(False)
                 continue
-            z.show(z.wanted and not self.hidden)
+            if self.embed:
+                z.ensure_parent(bars[z.screen])   # chaque zone dans la barre de son ecran
+            z.show(z.wanted and not (self.hidden and not z.embedded))
             if z.items:
                 from taskbar_uia import free_width
                 off = self.offset(z.side)
@@ -1986,8 +2276,9 @@ class App:
             if z.shown:
                 z.place(zr, self.offset(z.side))
         self._debug_dump(r, spans)
-        # La barre des taches repasse devant a chaque clic : on se remet au-dessus
-        self.raise_now()
+        # Ancien mode : la barre des taches repasse devant a chaque clic, on se remet au-dessus
+        if legacy or any(not z.embedded for z in self.zones if z.shown):
+            self.raise_now()
 
     def _debug_dump(self, r, spans):
         """Diagnostic : HATASKBAR_DEBUG=fichier -> etat des zones ecrit toutes les 2 s."""
@@ -2001,8 +2292,9 @@ class App:
             for z in self.zones:
                 off = self.offset(z.side)
                 anchor = r.left + off if z.side == "left" else r.right - off
-                lines.append("  %s anchor=%d free=%s geom=%s req=%d items=%s overflow=%d slaves=%s" % (
-                    z.side, anchor, free_width(spans, z.side, anchor), z.geom, z.container.winfo_reqwidth(),
+                lines.append("  %s embedded=%s anchor=%d free=%s geom=%s req=%d items=%s overflow=%d slaves=%s" % (
+                    z.side, z.embedded, anchor, free_width(spans, z.side, anchor), z.geom,
+                    z.container.winfo_reqwidth(),
                     [(type(i).__name__[0], i.frame.winfo_reqwidth(), i.frame.winfo_ismapped()) for i in z.items],
                     len(z.overflow), [(w.winfo_class(), w.winfo_reqwidth()) for w in z.container.pack_slaves()]))
             with open(path, "a", encoding="utf-8") as f:
@@ -2105,7 +2397,7 @@ class App:
         m.add_command(label=_("Quitter"), command=self.quit)
         self.menu_open = True
         try:
-            user32.SetForegroundWindow(self.main_zone.hwnd)  # sinon le menu ne se ferme pas en cliquant ailleurs
+            user32.SetForegroundWindow(self.menu_owner())  # sinon le menu ne se ferme pas en cliquant ailleurs
             m.tk_popup(x, y)     # sous Windows : rend la main quand le menu se ferme
         finally:
             self.menu_open = False

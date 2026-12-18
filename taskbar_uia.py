@@ -5,6 +5,7 @@ dans un thread qui relit la barre toutes les 1,5 s. Sert a ne pas recouvrir ces 
 de HA Taskbar qui n'ont plus la place passent dans un bouton « +N ».
 """
 import ctypes
+import os
 import threading
 import time
 from ctypes import POINTER, byref, c_void_p, wintypes
@@ -12,7 +13,7 @@ from ctypes import POINTER, byref, c_void_p, wintypes
 ole32 = ctypes.windll.ole32
 oleaut32 = ctypes.windll.oleaut32
 
-TREE_SCOPE_DESCENDANTS = 4
+TREE_SCOPE_CHILDREN, TREE_SCOPE_DESCENDANTS, TREE_SCOPE_SUBTREE = 2, 4, 7
 # Classes UI Automation des boutons de la barre des taches de Windows 11 (et de Windows 10)
 BUTTON_CLASSES = ("ToggleButton", "Taskbar.TaskListButtonAutomationPeer", "TrayNotifyWnd", "Start",
                   "TrayButton", "MSTaskListWClass")
@@ -90,29 +91,54 @@ class TaskbarButtons:
         hwnd = self.get_hwnd()
         if not hwnd:
             return None
-        root, arr = c_void_p(), c_void_p()
+        root, kids = c_void_p(), c_void_p()
         _vcall(uia, 6, wintypes.HWND, POINTER(c_void_p))(hwnd, byref(root))      # ElementFromHandle
         try:
-            _vcall(root, 6, ctypes.c_int, c_void_p, POINTER(c_void_p))(TREE_SCOPE_DESCENDANTS, cond, byref(arr))
-            n = ctypes.c_int()
-            _vcall(arr, 3, POINTER(ctypes.c_int))(byref(n))                       # get_Length
+            # Enfants directs de la barre, sauf les notres (zones incrustees) : les parcourir ferait
+            # interroger le fil de Tk pour chaque widget, pour rien
+            _vcall(root, 6, ctypes.c_int, c_void_p, POINTER(c_void_p))(TREE_SCOPE_CHILDREN, cond, byref(kids))
             spans = []
-            for i in range(n.value):
-                el = c_void_p()
-                _vcall(arr, 4, ctypes.c_int, POINTER(c_void_p))(i, byref(el))     # GetElement
+            for child in self._elements(kids):
                 try:
-                    cls = _bstr(el, 30)                                           # get_CurrentClassName
-                    if cls in BUTTON_CLASSES or cls.startswith(BUTTON_PREFIXES):
-                        r = wintypes.RECT()
-                        _vcall(el, 43, POINTER(wintypes.RECT))(byref(r))          # get_CurrentBoundingRectangle
-                        if r.right > r.left:
-                            spans.append((r.left, r.right))
+                    pid = ctypes.c_int()
+                    _vcall(child, 20, POINTER(ctypes.c_int))(byref(pid))          # get_CurrentProcessId
+                    if pid.value == os.getpid():
+                        continue
+                    arr = c_void_p()
+                    _vcall(child, 6, ctypes.c_int, c_void_p, POINTER(c_void_p))(TREE_SCOPE_SUBTREE, cond, byref(arr))
+                    try:
+                        for el in self._elements(arr):
+                            try:
+                                cls = _bstr(el, 30)                               # get_CurrentClassName
+                                if cls in BUTTON_CLASSES or cls.startswith(BUTTON_PREFIXES):
+                                    r = wintypes.RECT()
+                                    _vcall(el, 43, POINTER(wintypes.RECT))(byref(r))   # get_CurrentBoundingRectangle
+                                    if r.right > r.left:
+                                        spans.append((r.left, r.right))
+                            finally:
+                                _release(el)
+                    finally:
+                        _release(arr)
+                except OSError:
+                    continue
                 finally:
-                    _release(el)
+                    _release(child)
             return spans
         finally:
-            _release(arr)
+            _release(kids)
             _release(root)
+
+    @staticmethod
+    def _elements(arr):
+        """Elements d'un IUIAutomationElementArray (a liberer par l'appelant)."""
+        if not arr:
+            return
+        n = ctypes.c_int()
+        _vcall(arr, 3, POINTER(ctypes.c_int))(byref(n))                           # get_Length
+        for i in range(n.value):
+            el = c_void_p()
+            _vcall(arr, 4, ctypes.c_int, POINTER(c_void_p))(i, byref(el))         # GetElement
+            yield el
 
 
 def free_width(spans, side, anchor, margin=6):

@@ -11,6 +11,7 @@
   "opacity": 1.0,
   "transparent_bg": true,
   "hide_on_fullscreen": true,
+  "embed_in_taskbar": true,
   "show_icons": true,
   "anim_icons": true,
   "theme_mode": "system",
